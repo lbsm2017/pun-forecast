@@ -258,15 +258,19 @@ def test_past_covariate_shape():
     p = cov.past(ctx)
     assert p.shape == (1, len(ctx))
     assert abs(p.mean()) < 1e-9
+    both = C.Covariates(gas=cov.gas, co2=cov.gas * 2 + 1).past(ctx, ["gas", "co2"])
+    assert both.shape == (2, len(ctx))
+    with pytest.raises(C.CovariateError):
+        C.Covariates(gas=cov.gas).past(ctx, ["co2"])
 
 
 # ---------------------------------------------------- registro dei modelli
 
 def test_split_name():
-    assert F.split_name("timestral-28m") == ("timestral-28m", False, False)
-    assert F.split_name("timestral-28m+meteo") == ("timestral-28m", True, False)
-    assert F.split_name("timestral-209m+meteo+gas") == ("timestral-209m", True, True)
-    assert F.split_name("timestral-28m+gas") == ("timestral-28m", False, True)
+    assert F.split_name("timestral-28m") == ("timestral-28m", frozenset())
+    assert F.split_name("timestral-28m+meteo") == ("timestral-28m", {"meteo"})
+    assert F.split_name("timestral-209m+meteo+gas") == ("timestral-209m", {"meteo", "gas"})
+    assert F.split_name("timestral-28m+meteo+gas+co2") == ("timestral-28m", {"meteo", "gas", "co2"})
 
 
 def test_hourly_models_only_with_available_covariates():
@@ -278,6 +282,14 @@ def test_hourly_models_only_with_available_covariates():
     gas = F.hourly_models(C.Covariates(gas=pd.Series([1.0], index=pd.to_datetime(["2026-01-01"]))))
     assert "timestral-28m+gas" in gas and "timestral-28m+meteo" not in gas
     assert set(F.HOURLY) <= set(gas)
+    s = pd.Series([1.0], index=pd.to_datetime(["2026-01-01"]))
+    every = F.hourly_models(C.Covariates(weather=wx, gas=s, co2=s))
+    for name in ("timestral-28m+co2", "timestral-28m+meteo+co2", "timestral-28m+meteo+gas+co2",
+                 "timestral-209m+meteo+gas+co2"):
+        assert name in every, name
+    # i nomi che il backtest prova esistono quando ci sono tutti i dati
+    from pun import build as Bd
+    assert set(Bd.COV_VARIANTS + Bd.COV_VARIANTS_FULL) <= set(every)
 
 
 def test_run_hourly_with_registry(hourly_prices):

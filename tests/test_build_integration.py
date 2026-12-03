@@ -33,24 +33,28 @@ def _prices(days_back: int = 400) -> pd.Series:
 
 
 def _metrics(mae: float) -> dict:
-    return {"mae_1": mae, "mae_7": mae + 2, "mae_30": mae + 6, "daily_mae_30": mae + 4,
-            "coverage90": 0.85, "hit6": 0.7, "n": 26, "seconds": 1.0}
+    return {"mae_1": mae, "mae_7": mae + 2, "coverage90": 0.85, "hit6": 0.7, "n": 26, "seconds": 1.0}
 
 
-def _bt_dict(hourly_model: str) -> dict:
+def _bt_dict(hourly_model: str, d30: str = "flat-28d") -> dict:
     return {
+        "version": B.BT_VERSION,
         "as_of": date.today().isoformat(),
         "hourly": {"naive-week": _metrics(18.0), "timestral-28m": _metrics(13.0),
                    "timestral-28m+meteo": _metrics(12.0)},
-        "daily": {"flat-28d": {"mae_30": 19.0, "mae_90": 25.0, "coverage90": 0.73,
-                               "month1_mae": 15.0, "month2_mae": 20.0, "month3_mae": 25.0}},
-        "hourly_model": hourly_model,
-        "daily_model": "flat-28d",
+        "daily": {m: {"mae_30": 19.0, "mae_90": 25.0, "coverage90": 0.73, "n": 24,
+                      "month1_mae": 15.0, "month2_mae": 20.0, "month3_mae": 25.0}
+                  for m in ("flat-28d", "seasonal-ratio")},
+        "daily365": {"seasonal-ratio": {"mae_30": 19.0, "mae_90": 25.0, "mae_365": 30.0, "coverage90": 0.8, "n": 12,
+                                        "month1_mae": 15.0, "month2_mae": 20.0, "month3_mae": 25.0,
+                                        "quarter1_mae": 12.0, "quarter2_mae": 20.0, "quarter3_mae": 25.0,
+                                        "quarter4_mae": 30.0}},
+        "models": {"h7": hourly_model, "d30": d30, "d90": "flat-28d", "d365": "seasonal-ratio"},
     }
 
 
-def _backtest(path: Path, hourly_model: str) -> Path:
-    path.write_text(json.dumps(_bt_dict(hourly_model)), encoding="utf-8")
+def _backtest(path: Path, hourly_model: str, **kw) -> Path:
+    path.write_text(json.dumps(_bt_dict(hourly_model, **kw)), encoding="utf-8")
     return path
 
 
@@ -66,7 +70,7 @@ def offline(monkeypatch):
     s = _prices()
     monkeypatch.setattr(B, "load_prices", lambda p, cache, start, progress=None: (s, p.label))
     monkeypatch.setattr(B, "load_weather", lambda *a, **k: None)
-    monkeypatch.setattr(B, "load_gas", lambda *a, **k: None)
+    monkeypatch.setattr(B, "load_market", lambda *a, **k: None)
     monkeypatch.setitem(F.HOURLY, "timestral-28m", F.naive_week)
     monkeypatch.setattr(SO, "fetch_pv_forecast", _fake_pv)
     return s
@@ -158,9 +162,51 @@ def test_reliability_reports_model_actually_used():
 def test_build_falls_back_without_covariates(offline, tmp_path, capsys):
     p = B.profile("public", tmp_path, out=tmp_path / "site")
     data = B.build(p, tmp_path / "cache", _backtest(tmp_path / "bt.json", "timestral-28m+meteo"))
-    assert data["model"]["hourly"] == "timestral-28m"
+    assert data["model"]["h7"] == "timestral-28m"
     r = data["reliability"]
     assert r["model"] == "timestral-28m" and r["picked"] == "timestral-28m+meteo"
     assert r["mae_1"] == B.kwh(13.0)  # cifre del modello usato, non di quello con meteo (12,0)
     assert not any("Open-Meteo.com" in a for a in data["attribution"])
     assert "uso timestral-28m" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------ un modello per orizzonte
+
+def test_build_one_model_per_horizon(offline, tmp_path):
+    p = B.profile("public", tmp_path, out=tmp_path / "site")
+    data = B.build(p, tmp_path / "cache", _backtest(tmp_path / "bt.json", "naive-week"))
+    json.dumps(data)
+    assert data["model"] == {"h7": "naive-week", "d30": "flat-28d", "d90": "flat-28d", "d365": "seasonal-ratio"}
+    assert len(data["forecast30"]) == 30 and len(data["forecast90"]) == 90
+    assert len(data["forecast365"]) == 365 and "forecast52" not in data
+    # 12 mesi dal modello giornaliero: parte il giorno dopo l'ultimo prezzo reale
+    assert date.fromisoformat(data["forecast365"][0]["d"]) > date.fromisoformat(data["history"][-1]["d"])
+    # previsione oraria fino a oggi+7, non oltre il necessario
+    last = date.fromisoformat(data["hourly7"]["forecast"][-1]["t"][:10])
+    assert last == date.today() + timedelta(days=7)
+    r = data["reliability"]
+    assert r["mae_365_daily"] == B.kwh(30.0) and r["n_365"] == 12
+
+
+def test_build_separate_daily_models(offline, tmp_path):
+    p = B.profile("public", tmp_path, out=tmp_path / "site")
+    data = B.build(p, tmp_path / "cache", _backtest(tmp_path / "bt.json", "naive-week", d30="seasonal-ratio"))
+    assert data["model"]["d30"] == "seasonal-ratio" and data["model"]["d90"] == "flat-28d"
+    # il blocco 3 mesi viene dal modello d90 (media costante), i 30 giorni dal profilo stagionale
+    assert len({r["q50"] for r in data["forecast90"]}) == 1
+    assert len({r["q50"] for r in data["forecast30"]}) > 1
+
+
+def test_old_backtest_version_is_ignored(tmp_path):
+    old = _bt_dict("naive-week")
+    del old["version"]
+    path = tmp_path / "bt.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    assert B.load_backtest(path) is None
+    path.write_text(json.dumps(_bt_dict("naive-week")), encoding="utf-8")
+    assert B.load_backtest(path)["models"]["h7"] == "naive-week"
+
+
+def test_model_names_with_co2():
+    assert B.model_name("timestral-209m+meteo+gas+co2") == "Timestral 209M + meteo + gas + CO2"
+    assert B.model_name("timestral-28m+co2") == "Timestral 28M + CO2"

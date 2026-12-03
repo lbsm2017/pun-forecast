@@ -1,15 +1,18 @@
-"""Modelli di previsione: Timestral (zero-shot) e due baseline semplici per confronto.
+"""Modelli di previsione: Timestral (zero-shot) e baseline semplici per confronto.
 
 Tutte le funzioni ricevono la serie storica fino all'istante di emissione e
 restituiscono un DataFrame con colonne q05, q50, q95 (intervallo 90%).
-- Orario: fino a 30+ giorni, risoluzione oraria.
-- Giornaliero: fino a 90 giorni sulle medie giornaliere, con storico lungo
-  (dal 2015) per cogliere la stagionalità annuale.
+Un modello per orizzonte (decisione dell'utente, 2026-11-17):
+- Orario: 7 giorni, risoluzione oraria.
+- Giornaliero: 30 giorni, 3 mesi e 12 mesi sulle medie giornaliere, con storico
+  lungo (dal 2015) per cogliere la stagionalità annuale. Il settimanale per i 12 mesi
+  è stato provato e tolto il 2026-11-17: la scelta cadeva sulla media piatta.
 """
 
 from __future__ import annotations
 
-from functools import lru_cache
+import os
+from itertools import combinations
 
 import numpy as np
 import pandas as pd
@@ -19,11 +22,45 @@ COLS = ("q05", "q50", "q95")
 MAX_CONTEXT = 32768
 
 
-@lru_cache(maxsize=4)
-def _load(model_id: str):
-    from timestral import TimestralForecaster  # import lento: solo se serve
+def threads() -> int:
+    """Core usati da Timestral: metà della CPU (il PC resta usabile durante il backtest).
+    PUN_THREADS=n per sceglierne n; PUN_THREADS=0 per usarli tutti (es. su GitHub Actions)."""
+    n = os.cpu_count() or 2
+    want = os.environ.get("PUN_THREADS", "").strip()
+    if want.isdigit():
+        return n if int(want) == 0 else max(1, min(n, int(want)))
+    return max(1, n // 2)
 
-    return TimestralForecaster.from_pretrained(model_id)
+
+_LOADED: dict = {}
+
+
+def _load(model_id: str):
+    """Un solo modello in memoria alla volta: il 209M pesa ~840 MB, il 28M ~110 MB.
+    Il backtest prova i modelli raggruppati per taglia (`load_order`), così ognuno si carica una volta."""
+    if model_id not in _LOADED:
+        import gc
+
+        import torch
+        from timestral import TimestralForecaster  # import lento: solo se serve
+
+        _LOADED.clear()
+        gc.collect()
+        torch.set_num_threads(threads())
+        _LOADED[model_id] = TimestralForecaster.from_pretrained(model_id)
+    return _LOADED[model_id]
+
+
+def load_order(name: str) -> int:
+    """Chiave per ordinare i modelli: baseline, poi 28M, poi 209M."""
+    base = name.partition("+")[0]
+    return list(TIMESTRAL_IDS).index(base) + 1 if base in TIMESTRAL_IDS else 0
+
+
+def _quantiles(fc, index) -> pd.DataFrame:
+    levels = list(fc.quantile_levels)
+    q = np.asarray(fc.quantiles)[0, 0]  # (steps, n_levels)
+    return pd.DataFrame({c: q[:, levels.index(lv)] for c, lv in zip(COLS, QUANTILES)}, index=index)
 
 
 def _future_index(last: pd.Timestamp, steps: int, freq: str) -> pd.DatetimeIndex:
@@ -38,29 +75,36 @@ def timestral(history: pd.Series, steps: int, freq: str, model_id: str) -> pd.Da
     """Previsione probabilistica zero-shot. `history` deve essere regolare (senza buchi)."""
     ctx = history.to_numpy(dtype="float64")[-MAX_CONTEXT:]
     fc = _load(model_id).forecast(ctx, prediction_length=steps)
-    levels = list(fc.quantile_levels)
-    q = np.asarray(fc.quantiles)[0, 0]  # (steps, n_levels)
-    data = {c: q[:, levels.index(lv)] for c, lv in zip(COLS, QUANTILES)}
-    return pd.DataFrame(data, index=_future_index(history.index[-1], steps, freq))
+    return _quantiles(fc, _future_index(history.index[-1], steps, freq))
 
 
-def timestral_cov(history: pd.Series, steps: int, model_id: str, cov, weather: bool, gas: bool) -> pd.DataFrame:
-    """Timestral orario con covariate: meteo noto anche nel futuro, gas solo passato.
+def timestral_cov(history: pd.Series, steps: int, model_id: str, cov, tags: frozenset[str]) -> pd.DataFrame:
+    """Timestral orario con covariate: meteo noto anche nel futuro, gas e CO2 solo passati.
 
     `cov` è un `covariates.Covariates`; le covariate sono costruite sul contesto
     effettivamente usato (ultimi MAX_CONTEXT valori) e standardizzate lì.
     """
     hist = history.iloc[-MAX_CONTEXT:]
     kw = {}
-    if weather:
+    if "meteo" in tags:
         kw["known_covariates"] = cov.known(hist.index, steps)[None]
-    if gas:
-        kw["past_covariates"] = cov.past(hist.index)[None]
+    past = [t for t in PAST_TAGS if t in tags]
+    if past:
+        kw["past_covariates"] = cov.past(hist.index, past)[None]
     fc = _load(model_id).forecast(hist.to_numpy(dtype="float64"), prediction_length=steps, **kw)
-    levels = list(fc.quantile_levels)
-    q = np.asarray(fc.quantiles)[0, 0]
-    data = {c: q[:, levels.index(lv)] for c, lv in zip(COLS, QUANTILES)}
-    return pd.DataFrame(data, index=_future_index(history.index[-1], steps, "h"))
+    return _quantiles(fc, _future_index(history.index[-1], steps, "h"))
+
+
+def timestral_slow(history: pd.Series, steps: int, freq: str, model_id: str, cov, tags: frozenset[str]) -> pd.DataFrame:
+    """Timestral giornaliero con covariate lente e solo passate (gas, CO2, tassi e inflazione
+    BCE), note fino all'emissione: il giorno prima dell'ultimo del contesto (D, con i prezzi
+    di D+1 già noti)."""
+    hist = history.iloc[-MAX_CONTEXT:]
+    points = pd.DatetimeIndex(hist.index)
+    cutoff = points[-1] - pd.Timedelta(days=1)
+    past = cov.slow(points, cutoff, [t for t in SLOW_TAGS if t in tags])
+    fc = _load(model_id).forecast(hist.to_numpy(dtype="float64"), prediction_length=steps, past_covariates=past[None])
+    return _quantiles(fc, _future_index(history.index[-1], steps, freq))
 
 
 def _band_from_errors(point: np.ndarray, errors: np.ndarray, index) -> pd.DataFrame:
@@ -143,27 +187,41 @@ DAILY = {
 
 BASELINES = {"naive-week", "mean-4w", "flat-28d", "seasonal-ratio"}
 
-# Varianti orarie con covariate: "<modello>+meteo", "+gas", "+meteo+gas".
+# Varianti con covariate: "<modello>+meteo", "+gas", "+co2", "+macro" e combinazioni, in quest'ordine.
 TIMESTRAL_IDS = {"timestral-28m": "mistralai/Timestral-28M", "timestral-209m": "mistralai/Timestral-209M"}
-COV_TAGS = {"+meteo": (True, False), "+gas": (False, True), "+meteo+gas": (True, True)}
+TAGS = ("meteo", "gas", "co2", "macro")
+HOURLY_TAGS = ("meteo", "gas", "co2")  # tassi e inflazione cambiano troppo piano per 7 giorni
+PAST_TAGS = ("gas", "co2")  # orario: note solo fino all'emissione
+SLOW_TAGS = ("gas", "co2", "macro")  # giornaliero: solo covariate passate
+MARKET_TAGS = frozenset(SLOW_TAGS)  # yfinance e BCE: solo profilo locale (per ora)
 
 
-def split_name(name: str) -> tuple[str, bool, bool]:
-    """"timestral-28m+meteo+gas" → ("timestral-28m", usa meteo, usa gas)."""
+def split_name(name: str) -> tuple[str, frozenset[str]]:
+    """"timestral-28m+meteo+gas" → ("timestral-28m", {"meteo", "gas"})."""
     base, _, rest = name.partition("+")
-    tags = set(rest.split("+")) if rest else set()
-    return base, "meteo" in tags, "gas" in tags
+    return base, frozenset(rest.split("+")) if rest else frozenset()
+
+
+def _variants(models: dict, cov, tags: tuple[str, ...], make) -> dict:
+    """`models` più tutte le combinazioni dei `tags` di cui `cov` ha i dati."""
+    models = dict(models)
+    if cov is None:
+        return models
+    have = [t for t in tags if cov.has(t)]
+    for base, model_id in TIMESTRAL_IDS.items():
+        for k in range(1, len(have) + 1):
+            for combo in combinations(have, k):
+                models[base + "+" + "+".join(combo)] = (lambda h, n, mid=model_id, tg=frozenset(combo):
+                                                        make(h, n, mid, tg))
+    return models
 
 
 def hourly_models(cov=None) -> dict:
-    """HOURLY più le varianti con covariate disponibili in `cov` (covariates.Covariates)."""
-    models = dict(HOURLY)
-    if cov is None:
-        return models
-    for base, model_id in TIMESTRAL_IDS.items():
-        for tag, (w, g) in COV_TAGS.items():
-            if (w and cov.weather is None) or (g and cov.gas is None):
-                continue
-            models[base + tag] = (lambda h, n, mid=model_id, w=w, g=g:
-                                  timestral_cov(h, n, mid, cov, weather=w, gas=g))
-    return models
+    """HOURLY più le varianti con meteo, gas e CO2 disponibili in `cov` (covariates.Covariates)."""
+    return _variants(HOURLY, cov, HOURLY_TAGS, lambda h, n, mid, tg: timestral_cov(h, n, mid, cov, tg))
+
+
+def daily_models(cov=None) -> dict:
+    """DAILY più le varianti con gas, CO2, tassi e inflazione disponibili in `cov`."""
+    return _variants(DAILY, cov, SLOW_TAGS, lambda h, n, mid, tg: timestral_slow(h, n, "D", mid, cov, tg))
+

@@ -14,6 +14,7 @@ from . import backtest as B
 from . import console as K
 from . import covariates as C
 from . import forecast as F
+from . import macro as M
 from . import solar as SO
 from . import sources as S
 
@@ -21,14 +22,30 @@ ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "web" / "index.html"
 HOURLY_START = date(2023, 1, 1)   # contesto orario (prima c'è la crisi 2022)
 DAILY_START = date(2015, 1, 1)    # contesto giornaliero: più anni per la stagionalità
-DEFAULT_HOURLY = "timestral-28m"
-DEFAULT_DAILY = "timestral-28m"
-# varianti con covariate provate nel backtest (solo quelle con dati disponibili);
-# il gas (yfinance) solo nel profilo locale, mai su GitHub Actions
-COV_VARIANTS = ["timestral-28m+meteo", "timestral-28m+gas", "timestral-28m+meteo+gas"]
+BT_VERSION = 3  # 2026-11-17: un modello per orizzonte (7 giorni orario; 30 giorni, 3 mesi e 12 mesi giornaliero)
+# orizzonte → (backtest, metrica di scelta); modello di riserva se il backtest manca
+HORIZONS = {"h7": ("hourly", "mae_7"), "d30": ("daily", "mae_30"), "d90": ("daily", "mae_90"),
+            "d365": ("daily365", "mae_365")}
+# a 12 mesi una media costante può vincere sull'errore ma non dice nulla sulla stagione:
+# resta in classifica come riferimento, non si sceglie (richiesta dell'utente, 2026-11-17)
+NOT_ELIGIBLE = {"d365": {"flat-28d"}}
+DEFAULT_MODELS = {"h7": "timestral-28m", "d30": "timestral-28m", "d90": "timestral-28m", "d365": "timestral-28m"}
+HOURLY_DAYS = 8  # previsione oraria: copre sempre fino a oggi+7, anche senza i prezzi di domani
+# varianti con covariate provate nel backtest orario (solo quelle con dati disponibili).
+# 2026-12-03, decisione dell'utente: nell'orario solo il meteo. Gas e CO2 sopra il meteo
+# cambiavano l'errore a 7 giorni dello 0,1-0,4% (rumore) e allungavano il backtest locale
+# da ~73 a 192 minuti (docs/wiki/risultati-backtest-2026-12-03.md)
+COV_VARIANTS = ["timestral-28m+meteo"]
 COV_VARIANTS_FULL = ["timestral-209m+meteo"]  # lente: non con --quick
-COV_ATTRIBUTION = {"meteo": "Meteo: Open-Meteo.com (CC BY 4.0)",
-                   "gas": "Gas TTF: Yahoo Finance (uso personale)"}
+# tutti i candidati orari: un backtest salvato prima con altri modelli si rilegge solo su questi
+HOURLY_CANDIDATES = ["naive-week", "mean-4w", "timestral-28m", "timestral-209m"] + COV_VARIANTS + COV_VARIANTS_FULL
+# giornaliero e settimanale: covariate lente, solo locale; veloci, si provano anche con --quick
+SLOW_VARIANTS = ["timestral-28m+gas", "timestral-28m+co2", "timestral-28m+macro", "timestral-28m+gas+co2",
+                 "timestral-28m+gas+co2+macro"]
+COV_ATTRIBUTION = {"macro": M.ATTRIBUTION,
+                   "meteo": "Meteo: Open-Meteo.com (CC BY 4.0)",
+                   "gas": "Gas TTF: Yahoo Finance (uso personale)",
+                   "co2": "CO2: SparkChange Physical Carbon EUA ETC, Yahoo Finance (uso personale)"}
 
 
 @dataclass
@@ -169,12 +186,29 @@ def gme_label(gme_idx: pd.DatetimeIndex, all_idx: pd.DatetimeIndex, days: int = 
 
 
 def load_backtest(path: Path) -> dict | None:
+    """Ultimo backtest, o None se manca o è di una versione precedente (va rifatto).
+
+    Se contiene modelli orari non più candidati (backtest fatto prima del 2026-12-03),
+    si tengono solo i candidati attuali e il modello orario si risceglie tra questi:
+    non serve rifare il backtest."""
     if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
+        bt = json.loads(path.read_text(encoding="utf-8"))
+        if bt.get("version") == BT_VERSION:
+            return only_candidates(bt)
     return None
 
 
-def load_covariates(p: Profile, cache: Path, weather: bool = True, gas: bool = False,
+def only_candidates(bt: dict) -> dict:
+    hourly = bt.get("hourly") or {}
+    keep = {m: r for m, r in hourly.items() if m in HOURLY_CANDIDATES}
+    if keep and len(keep) < len(hourly):
+        bt = dict(bt, hourly=keep)
+        bt["models"] = dict(bt["models"], h7=B.pick(keep, HORIZONS["h7"][1]))
+        bt["ranking"] = ranking(bt)
+    return bt
+
+
+def load_covariates(p: Profile, cache: Path, weather: bool = True, market: bool = False,
                     backtest: bool = False) -> C.Covariates | None:
     """Scarica le covariate richieste; se una fonte fallisce si prosegue senza (con avviso).
 
@@ -182,8 +216,7 @@ def load_covariates(p: Profile, cache: Path, weather: bool = True, gas: bool = F
     altrimenti osservato + previsione Open-Meteo, emissione = adesso.
     """
     wx = load_weather(p, cache, forecast=not backtest) if weather else None
-    g = load_gas(p) if gas else None
-    return make_covariates(wx, g, backtest)
+    return make_covariates(wx, load_market(p, cache) if market else None, backtest)
 
 
 def load_weather(p: Profile, cache: Path, forecast: bool = True, progress=None) -> pd.DataFrame | None:
@@ -194,38 +227,94 @@ def load_weather(p: Profile, cache: Path, forecast: bool = True, progress=None) 
         return None
 
 
-def load_gas(p: Profile) -> pd.Series | None:
-    """TTF in €/MWh, solo profilo locale (yfinance: uso personale)."""
-    return C.ttf_daily(HOURLY_START - timedelta(days=60)) if p.name == "local" else None
-
-
-def make_covariates(wx, g, backtest: bool = False) -> C.Covariates | None:
-    if wx is None and g is None:
+def load_market(p: Profile, cache: Path | None = None) -> dict | None:
+    """Gas TTF (€/MWh) e CO2 EUA (€/t), solo profilo locale (yfinance: uso personale)."""
+    if p.name != "local":
         return None
-    return C.Covariates(weather=wx, gas=g,
+    start = HOURLY_START - timedelta(days=60)
+    return {"gas": C.ttf_daily(start, cache), "co2": C.co2_daily(start, cache)}
+
+
+def load_macro(p: Profile, cache: Path | None = None) -> pd.DataFrame | None:
+    """Tasso BCE sui depositi e inflazione Italia (BCE), solo profilo locale per ora."""
+    if p.name != "local":
+        return None
+    try:
+        return M.macro(cache)
+    except Exception as e:  # noqa: BLE001 - rete o formato: si va avanti senza
+        C.warn(f"tassi e inflazione BCE non disponibili ({e})")
+        return None
+
+
+def make_covariates(wx, market: dict | None, backtest: bool = False, macro=None) -> C.Covariates | None:
+    market = market or {}
+    g, co2 = market.get("gas"), market.get("co2")
+    if wx is None and g is None and co2 is None and macro is None:
+        return None
+    return C.Covariates(weather=wx, gas=g, co2=co2, macro=macro,
                         weather_known_days=C.FORECAST_DAYS if backtest else None,
                         issue=None if backtest else pd.Timestamp.now(tz=S.TZ))
 
 
-def fetch_inputs(p: Profile, cache: Path, con: K.Console, weather: bool, gas: bool,
+def fetch_inputs(p: Profile, cache: Path, con: K.Console, weather: bool, market: bool,
                  forecast_weather: bool = True, pv_cfg=None) -> dict:
     """Scarica in parallelo le fonti indipendenti (siti diversi, nessun carico in più su
-    ciascuno): prezzi, meteo, gas, produzione fotovoltaica. Solo i prezzi sono indispensabili."""
+    ciascuno): prezzi, meteo, gas e CO2, produzione fotovoltaica. Solo i prezzi sono indispensabili."""
     n_city = len({C.ZONE_CITY[z] for z in p.zones})
+    ec, om, yf = _counted(lambda: S.CALLS), _counted(lambda: C.CALLS["open-meteo"]), _counted(lambda: C.CALLS["yfinance"])
     jobs = [K.Job("prices", f"Prezzi energia · {len(p.zones)} zon{'a' if len(p.zones) == 1 else 'e'}",
-                  lambda t: load_prices(p, cache, DAILY_START, progress=t.update),
-                  required=True, summary=lambda r: f"{r[1]} · fino al {_dm(r[0].index[-1])}")]
+                  ec(lambda t: load_prices(p, cache, DAILY_START, progress=t.update)),
+                  required=True, summary=lambda r: f"{r[1]} · fino al {_dm(r[0].index[-1])} · {ec.text()}")]
     if weather:
         jobs.append(K.Job("weather", f"Meteo · {n_city} città",
-                          lambda t: load_weather(p, cache, forecast_weather, progress=t.update),
-                          summary=lambda w: "Open-Meteo" + (" · previsione 16 giorni" if forecast_weather else "")))
-    if gas and p.name == "local":
-        jobs.append(K.Job("gas", "Gas TTF", lambda t: load_gas(p),
-                          summary=lambda g: f"{_it(g.iloc[-1], 2)} €/MWh · {_dm(g.index[-1])}"))
+                          om(lambda t: load_weather(p, cache, forecast_weather, progress=t.update)),
+                          summary=lambda w: "Open-Meteo" + (" · previsione 16 giorni" if forecast_weather else "")
+                                            + f" · {om.text()}"))
+    if market and p.name == "local":
+        ecb = _counted(lambda: M.CALLS)
+        jobs.append(K.Job("market", "Gas TTF e CO2", yf(lambda t: load_market(p, cache)),
+                          summary=lambda m: _market_text(m) + f" · {yf.text()}"))
+        jobs.append(K.Job("macro", "BCE · tassi e inflazione", ecb(lambda t: load_macro(p, cache)),
+                          summary=lambda m: _macro_text(m) + f" · {ecb.text()}"))
     if pv_cfg is not None:
         jobs.append(K.Job("pv", "Produzione fotovoltaica", lambda t: load_pv(pv_cfg, cache),
                           summary=lambda pv: f"{_it(_pv_day(pv, 1), 1)} kWh previsti domani"))
     return con.run(jobs)
+
+
+def _market_text(m: dict | None) -> str:
+    parts = []
+    for k, unit in (("gas", "€/MWh"), ("co2", "€/t")):
+        s = (m or {}).get(k)
+        if s is not None and len(s):
+            parts.append(f"{'gas' if k == 'gas' else 'CO2'} {_it(s.iloc[-1], 2)} {unit} ({_dm(s.index[-1])})")
+    return " · ".join(parts) or "non disponibili"
+
+
+def _macro_text(m: pd.DataFrame | None) -> str:
+    if m is None or m.empty:
+        return "non disponibili"
+    last = m.iloc[-1]
+    return f"tasso sui depositi {_it(last['dfr'], 2)}% · inflazione Italia {_it(last['hicp'], 1)}%"
+
+
+class _counted:
+    """Conta le richieste di rete fatte da un job (per dire in console se tutto veniva dalla cache)."""
+
+    def __init__(self, read):
+        self.read, self.n = read, 0
+
+    def __call__(self, fn):
+        def run(t):
+            n0 = self.read()
+            try:
+                return fn(t)
+            finally:
+                self.n = self.read() - n0
+        return run
+
+    def text(self) -> str:
+        return "tutto in cache" if self.n == 0 else f"{self.n} richiest{'a' if self.n == 1 else 'e'}"
 
 
 def _it(x: float, nd: int) -> str:
@@ -246,36 +335,116 @@ def run_backtest(p: Profile, cache: Path, path: Path, quick: bool = False,
                  con: K.Console | None = None) -> dict:
     con = con or K.get()
     con.step("Dati per il backtest")
-    got = fetch_inputs(p, cache, con, weather=True, gas=p.name == "local", forecast_weather=False)
+    got = fetch_inputs(p, cache, con, weather=True, market=p.name == "local", forecast_weather=False)
     longrun, _ = got["prices"]
     hourly = longrun[longrun.index >= pd.Timestamp(HOURLY_START, tz=S.TZ)]
-    n_h, n_d = (8, 8) if quick else (26, 24)
-    h_models = ["naive-week", "mean-4w", "timestral-28m"] + ([] if quick else ["timestral-209m"])
-    d_models = ["flat-28d", "seasonal-ratio", "timestral-28m"]
-    registry = F.hourly_models(make_covariates(got.get("weather"), got.get("gas"), backtest=True))
-    wanted = [m for m in COV_VARIANTS + ([] if quick else COV_VARIANTS_FULL)
-              if p.name == "local" or not F.split_name(m)[2]]  # gas solo in locale
-    skipped = [m for m in wanted if m not in registry]
-    if skipped:
-        C.warn(f"varianti senza dati, saltate: {', '.join(skipped)}")
-    h_models += [m for m in wanted if m in registry]
+    daily = B.daily_mean(longrun)
+    n_h, n_d, n_y = (8, 8, 6) if quick else (26, 24, 12)
+    big = [] if quick else ["timestral-209m"]
+    h_models = ["naive-week", "mean-4w", "timestral-28m"] + big
+    d_models = ["flat-28d", "seasonal-ratio", "timestral-28m"] + big
+    cov = make_covariates(got.get("weather"), got.get("market"), backtest=True, macro=got.get("macro"))
+    regs = {"hourly": F.hourly_models(cov), "daily": F.daily_models(cov)}
+
+    def add(models: list[str], kind: str, variants: list[str]) -> list[str]:
+        wanted = [m for m in variants if p.name == "local" or not F.split_name(m)[1] & F.MARKET_TAGS]
+        skipped = [m for m in wanted if m not in regs[kind]]
+        if skipped:
+            C.warn(f"varianti senza dati, saltate: {', '.join(skipped)}")
+        return models + [m for m in wanted if m in regs[kind]]
+
+    h_models = add(h_models, "hourly", COV_VARIANTS + ([] if quick else COV_VARIANTS_FULL))
+    d_models = add(d_models, "daily", SLOW_VARIANTS)
+    # raggruppati per taglia: un solo modello Timestral in memoria, caricato una volta per orizzonte
+    h_models, d_models = (sorted(ms, key=F.load_order) for ms in (h_models, d_models))
 
     con.step("Backtest" + (" rapido" if quick else ""))
-    # in fila: Timestral usa già tutti i core della CPU
+    # punto di ripresa: ogni modello finito si salva subito; se il backtest si interrompe,
+    # il lancio successivo sugli stessi dati riparte dai modelli mancanti
+    ck = Checkpoint(path.with_name(path.stem + ".partial.json"),
+                    {"version": BT_VERSION, "quick": quick, "prices_until": longrun.index[-1].isoformat()})
+    if ck.n:
+        con.warn(f"riprendo il backtest interrotto: {ck.n} risultati già pronti")
+    # in fila: Timestral usa già i core che gli lasciamo (forecast.threads)
     r = con.run([
-        K.Job("hourly", f"Orario · {len(h_models)} modelli",
-              lambda t: B.run_hourly(hourly, h_models, n_origins=n_h, registry=registry, progress=t.update),
-              required=True, summary=lambda h: f"migliore: {B.pick(h, 'mae_7')}"),
-        K.Job("daily", f"Giornaliero 3 mesi · {len(d_models)} modelli",
-              lambda t: B.run_daily(B.daily_mean(longrun), d_models, n_origins=n_d, progress=t.update),
-              required=True, summary=lambda d: f"migliore: {B.pick(d, 'mae_90')}"),
+        K.Job("hourly", f"7 giorni orario · {len(h_models)} modelli",
+              lambda t: B.run_hourly(hourly, h_models, n_origins=n_h, registry=regs["hourly"], progress=t.update,
+                                     **ck.hooks("hourly")),
+              required=True, summary=lambda h: f"migliore: {model_name(B.pick(h, 'mae_7'))}"),
+        K.Job("daily", f"30 giorni e 3 mesi giornaliero · {len(d_models)} modelli",
+              lambda t: B.run_daily(daily, d_models, n_origins=n_d, progress=t.update, registry=regs["daily"],
+                                    **ck.hooks("daily")),
+              required=True, summary=lambda d: f"migliori: {model_name(B.pick(d, 'mae_30'))} · "
+                                               f"{model_name(B.pick(d, 'mae_90'))}"),
+        # 12 mesi: emissioni ogni 28 giorni, meno numerose (ogni previsione copre un anno)
+        K.Job("daily365", f"12 mesi giornaliero · {len(d_models)} modelli",
+              lambda t: B.run_daily(daily, d_models, n_origins=n_y, step_days=28, horizon=365,
+                                    progress=t.update, registry=regs["daily"], **ck.hooks("daily365")),
+              required=True, summary=lambda y: "migliore: " + model_name(
+                  B.pick(y, "mae_365", NOT_ELIGIBLE["d365"]))),
     ], parallel=False)
-    res = {"as_of": date.today().isoformat(), "hourly": r["hourly"], "daily": r["daily"]}
-    res["hourly_model"] = B.pick(res["hourly"], "mae_7")
-    res["daily_model"] = B.pick(res["daily"], "mae_90")
+    res = {"version": BT_VERSION, "as_of": date.today().isoformat(), "quick": quick,
+           "hourly": r["hourly"], "daily": r["daily"], "daily365": r["daily365"]}
+    res["models"] = {h: B.pick(res[kind], metric, NOT_ELIGIBLE.get(h, ()))
+                     for h, (kind, metric) in HORIZONS.items()}
+    res["ranking"] = ranking(res)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    ck.clear()
     return res
+
+
+class Checkpoint:
+    """Risultati parziali del backtest, modello per modello, in un file accanto al backtest.
+
+    Valgono solo per gli stessi dati e le stesse impostazioni (`key`): con prezzi nuovi
+    le emissioni simulate cambiano e il confronto tra modelli non sarebbe più alla pari."""
+
+    def __init__(self, path: Path, key: dict):
+        self.path, self.key = path, key
+        self.parts: dict = {"hourly": {}, "daily": {}, "daily365": {}}
+        if path.exists():
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+                if old.get("key") == key:
+                    self.parts.update(old["parts"])
+            except (ValueError, KeyError, OSError):
+                pass  # file rovinato: si riparte da zero
+
+    @property
+    def n(self) -> int:
+        return sum(len(v) for v in self.parts.values())
+
+    def hooks(self, kind: str) -> dict:
+        """Argomenti `done` e `on_model` per run_hourly / run_daily."""
+        def save(name: str, res: dict) -> None:
+            self.parts[kind][name] = res
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"key": self.key, "parts": self.parts}), encoding="utf-8")
+            tmp.replace(self.path)
+        return {"done": dict(self.parts[kind]), "on_model": save}
+
+    def clear(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+
+# baseline di riferimento per ogni orizzonte (per dire di quanto migliora ciascun modello)
+REFERENCE = {"h7": "naive-week", "d30": "seasonal-ratio", "d90": "seasonal-ratio", "d365": "seasonal-ratio"}
+
+
+def ranking(res: dict) -> dict:
+    """Classifica dei modelli per ogni orizzonte, dal migliore: errore (€/MWh), copertura
+    dell'intervallo 90% e guadagno rispetto alla baseline di riferimento (positivo = meglio)."""
+    out = {}
+    for h, (kind, metric) in HORIZONS.items():
+        rows = res[kind]
+        ref = rows.get(REFERENCE[h], {}).get(metric)
+        out[h] = [{"model": m, metric: round(r[metric], 2), "coverage90": round(r["coverage90"], 3),
+                   "vs_ref": round(1 - r[metric] / ref, 3) if ref else None, "seconds": r.get("seconds"),
+                   "eligible": m not in NOT_ELIGIBLE.get(h, ())}
+                  for m, r in sorted(rows.items(), key=lambda kv: kv[1][metric])]
+    return out
 
 
 def reliability(bt: dict | None, used: str | None = None) -> dict | None:
@@ -286,25 +455,33 @@ def reliability(bt: dict | None, used: str | None = None) -> dict | None:
     model: modello usato; figures_of: modello a cui si riferiscono le cifre; picked: scelta del backtest."""
     if not bt:
         return None
-    picked = bt["hourly_model"]
+    models = bt["models"]
+    picked = models["h7"]
     used = used or picked
     hm = used if used in bt["hourly"] else picked
     m, base = bt["hourly"][hm], bt["hourly"]["naive-week"]
+    d30, d90, y = bt["daily"][models["d30"]], bt["daily"][models["d90"]], bt["daily365"][models["d365"]]
     return {
         "as_of": bt["as_of"],
         "model": used,
         "figures_of": hm,
         "picked": picked,  # diverso da model se oggi le covariate non erano disponibili
-        "daily_model": bt["daily_model"],
+        "models": models | {"h7": used},
         "is_baseline": used in F.BASELINES,
         "hit6": m["hit6"],
         "coverage90": m["coverage90"],
         "mae_1": kwh(m["mae_1"]),
-        "mae_30_daily": kwh(m["daily_mae_30"]),
+        "mae_7": kwh(m["mae_7"]),
         "gain_vs_naive": round(1 - m["mae_7"] / base["mae_7"], 3),
         "n": int(m["n"]),
-        "month_mae": kwh([bt["daily"][bt["daily_model"]][f"month{i}_mae"] for i in (1, 2, 3)]),
-        "coverage90_daily": bt["daily"][bt["daily_model"]]["coverage90"],
+        "mae_30_daily": kwh(d30["mae_30"]),
+        "month_mae": kwh([d90[f"month{i}_mae"] for i in (1, 2, 3)]),
+        "coverage90_daily": d90["coverage90"],
+        "n_daily": int(d90["n"]),
+        "mae_365_daily": kwh(y["mae_365"]),
+        "quarter_mae": kwh([y[f"quarter{i}_mae"] for i in (1, 2, 3, 4)]),
+        "coverage90_365": y["coverage90"],
+        "n_365": int(y["n"]),
     }
 
 
@@ -313,16 +490,14 @@ def reliability(bt: dict | None, used: str | None = None) -> dict | None:
 def build(p: Profile, cache: Path, backtest_path: Path, con: K.Console | None = None) -> dict:
     con = con or K.get()
     bt = load_backtest(backtest_path)
-    h_model = bt["hourly_model"] if bt else DEFAULT_HOURLY
-    d_model = bt["daily_model"] if bt else DEFAULT_DAILY
-    base, use_w, use_g = F.split_name(h_model)
-    use_g = use_g and p.name == "local"
+    models = dict(bt["models"]) if bt else dict(DEFAULT_MODELS)
+    tags = frozenset().union(*(F.split_name(m)[1] for m in models.values()))
     pv_cfg = load_solar_config(p)
 
-    # 1) dati: fonti indipendenti in parallelo. Il meteo solo se il modello lo usa; il gas
-    # sempre nel profilo locale (si vede in console e nel riepilogo), nel modello solo se serve
+    # 1) dati: fonti indipendenti in parallelo. Il meteo solo se un modello lo usa; gas, CO2,
+    # tassi e inflazione sempre nel profilo locale (si vedono in console), nei modelli solo se servono
     con.step("Dati")
-    got = fetch_inputs(p, cache, con, weather=use_w, gas=p.name == "local", pv_cfg=pv_cfg)
+    got = fetch_inputs(p, cache, con, weather="meteo" in tags, market=p.name == "local", pv_cfg=pv_cfg)
     prices, label = got["prices"]
     hourly = B.regular_hourly(prices[prices.index >= pd.Timestamp(HOURLY_START, tz=S.TZ)])
     now = pd.Timestamp.now(tz=S.TZ)
@@ -333,25 +508,39 @@ def build(p: Profile, cache: Path, backtest_path: Path, con: K.Console | None = 
     last_day = max(d for d, n in complete.items() if n >= 23)
     hourly = hourly[hourly.index.date <= last_day]
 
-    # se le covariate mancano, si torna al modello base
-    registry = F.HOURLY
-    if use_w or use_g:
-        registry = F.hourly_models(make_covariates(got.get("weather"), got.get("gas")))
-        if h_model not in registry:
-            C.warn(f"covariate per {h_model} non disponibili: uso {base}")
-            h_model, use_w, use_g = base, False, False
-    cov_credits = [COV_ATTRIBUTION[k] for k, used in (("meteo", use_w), ("gas", use_g)) if used]
+    # se le covariate di un modello mancano, per quell'orizzonte si torna al modello base
+    cov = make_covariates(got.get("weather"), got.get("market"), macro=got.get("macro")) if tags else None
+    daily_regs = F.daily_models(cov)
+    regs = {"h7": F.hourly_models(cov), "d30": daily_regs, "d90": daily_regs, "d365": daily_regs}
+    for k, m in models.items():
+        if m not in regs[k]:
+            base = F.split_name(m)[0]
+            C.warn(f"covariate per {m} non disponibili: uso {base}")
+            models[k] = base
+    used = frozenset().union(*(F.split_name(m)[1] for m in models.values()))
+    cov_credits = [COV_ATTRIBUTION[k] for k in F.TAGS if k in used]
+    h_model = models["h7"]
+    registry = regs["h7"]
     daily_real = B.daily_mean(prices[prices.index.date <= last_day])
 
-    # 2) previsioni, in fila: Timestral usa già tutti i core della CPU
+    # 2) previsioni, un modello per orizzonte, in fila: Timestral usa già tutti i core della CPU
     con.step("Previsione")
-    fc = con.run([
-        K.Job("hourly", f"Orario 31 giorni · {model_name(h_model)}",
-              lambda t: registry[h_model](hourly, 31 * 24), required=True),
-        K.Job("daily", f"Giornaliero 12 mesi · {model_name(d_model)}",
-              lambda t: F.DAILY[d_model](daily_real, 365), required=True),
-    ], parallel=False)
-    fc_h, fc_d = fc["hourly"], fc["daily"]
+    d30_m, d90_m, y_m = models["d30"], models["d90"], models["d365"]
+    jobs = [K.Job("hourly", f"7 giorni orario · {model_name(h_model)}",
+                  lambda t: registry[h_model](hourly, HOURLY_DAYS * 24), required=True)]
+    if d30_m == d90_m:
+        jobs.append(K.Job("d90", f"30 giorni e 3 mesi giornaliero · {model_name(d90_m)}",
+                          lambda t: regs["d90"][d90_m](daily_real, 90), required=True))
+    else:
+        jobs += [K.Job("d30", f"30 giorni giornaliero · {model_name(d30_m)}",
+                       lambda t: regs["d30"][d30_m](daily_real, 30), required=True),
+                 K.Job("d90", f"3 mesi giornaliero · {model_name(d90_m)}",
+                       lambda t: regs["d90"][d90_m](daily_real, 90), required=True)]
+    jobs.append(K.Job("d365", f"12 mesi giornaliero · {model_name(y_m)}",
+                      lambda t: regs["d365"][y_m](daily_real, 365), required=True))
+    fc = con.run(jobs, parallel=False)
+    fc_h, fc_d, fc_y = fc["hourly"], fc["d90"], fc["d365"]
+    fc_30 = fc.get("d30", fc_d).iloc[:30]
 
     def hours_of(d: date, frame):
         return frame[frame.index.date == d]
@@ -378,15 +567,12 @@ def build(p: Profile, cache: Path, backtest_path: Path, con: K.Console | None = 
         week.append({"date": d.isoformat(), "kind": kind, "mean": kwh(v.mean()),
                      "min": kwh(v.min()), "max": kwh(v.max())})
 
-    # previsione giornaliera 30 giorni (dal modello orario) e 90 giorni (modello giornaliero)
-    fh = fc_h.copy()
-    fh["day"] = fh.index.date
-    d30 = fh.groupby("day")[["q05", "q50", "q95"]].mean().iloc[:30]
-    f30 = [{"d": d.isoformat(), "q05": kwh(r.q05), "q50": kwh(r.q50), "q95": kwh(r.q95)}
-           for d, r in d30.iterrows()]
-    f365 = [{"d": d.date().isoformat(), "q05": kwh(r.q05), "q50": kwh(r.q50), "q95": kwh(r.q95)}
-            for d, r in fc_d.iterrows()]
-    f90 = f365[:90]
+    # 30 giorni, 3 mesi e 12 mesi: medie giornaliere
+    def rows(frame):
+        return [{"d": d.date().isoformat(), "q05": kwh(r.q05), "q50": kwh(r.q50), "q95": kwh(r.q95)}
+                for d, r in frame.iterrows()]
+
+    f30, f90, f365 = rows(fc_30), rows(fc_d), rows(fc_y)
     months = []
     for i in range(3):
         blk = fc_d.iloc[i * 30:(i + 1) * 30]
@@ -399,6 +585,10 @@ def build(p: Profile, cache: Path, backtest_path: Path, con: K.Console | None = 
     # grafico 7 giorni: prezzi orari reali degli ultimi 3 giorni + previsione fino a oggi+7
     recent = hourly[hourly.index.date >= today - timedelta(days=3)]
     ahead = fc_h[fc_h.index.date <= today + timedelta(days=7)]
+    # fasce F1 e F2/F3 sui 7 giorni da domani: prezzi reali dove ci sono, altrimenti previsione
+    real7 = hourly[(hourly.index.date > today) & (hourly.index.date <= today + timedelta(days=7))]
+    f7 = pd.concat([pd.DataFrame({"q05": real7, "q50": real7, "q95": real7}),
+                    ahead[ahead.index > (real7.index[-1] if len(real7) else hourly.index[-1])]])
     hourly7 = {
         "actual": [{"t": t.isoformat(), "v": kwh(v)} for t, v in recent.items()],
         "forecast": [{"t": t.isoformat(), "q05": kwh(r.q05), "q50": kwh(r.q50), "q95": kwh(r.q95)}
@@ -407,11 +597,10 @@ def build(p: Profile, cache: Path, backtest_path: Path, con: K.Console | None = 
     today_real = hours_of(today, hourly)
     today_mean = kwh(today_real.mean()) if len(today_real) else history[-1]["v"]
 
-    f1 = fh.iloc[: 30 * 24]
-    mask = np.array([is_f1(t) for t in f1.index])
+    mask = np.array([is_f1(t) for t in f7.index])
     fasce = {
-        "F1": {k: kwh(f1.loc[mask, k].mean()) for k in ("q05", "q50", "q95")},
-        "F23": {k: kwh(f1.loc[~mask, k].mean()) for k in ("q05", "q50", "q95")},
+        "F1": {k: kwh(f7.loc[mask, k].mean()) for k in ("q05", "q50", "q95")},
+        "F23": {k: kwh(f7.loc[~mask, k].mean()) for k in ("q05", "q50", "q95")},
     }
 
     data = {
@@ -432,12 +621,14 @@ def build(p: Profile, cache: Path, backtest_path: Path, con: K.Console | None = 
         "day_after": blocks["day_after"],
         "week": week,
         "fasce": fasce,
-        "model": {"hourly": h_model, "daily": d_model},
+        "model": models,
         "reliability": reliability(bt, h_model),
     }
-    g = got.get("gas")
-    if g is not None and len(g):  # solo profilo locale: ultima chiusura TTF in €/MWh
-        data["gas_ttf"] = {"eur_mwh": round(float(g.iloc[-1]), 2), "date": g.index[-1].date().isoformat()}
+    mk = got.get("market") or {}  # solo profilo locale: ultime chiusure di gas TTF e CO2
+    for k, key, unit in (("gas", "gas_ttf", "eur_mwh"), ("co2", "co2_eua", "eur_t")):
+        s = mk.get(k)
+        if s is not None and len(s):
+            data[key] = {unit: round(float(s.iloc[-1]), 2), "date": s.index[-1].date().isoformat()}
     if p.name == "local" and got.get("pv") is not None:
         sol = solar_section(p, cache, hourly, fc_h, today, now, cfg=pv_cfg, pv=got["pv"])
         if sol:
@@ -448,11 +639,12 @@ def build(p: Profile, cache: Path, backtest_path: Path, con: K.Console | None = 
 
 def model_name(m: str) -> str:
     """"timestral-28m+meteo" → "Timestral 28M + meteo"."""
-    base, w, g = F.split_name(m)
+    base, tags = F.split_name(m)
     name = {"timestral-28m": "Timestral 28M", "timestral-209m": "Timestral 209M",
             "naive-week": "settimana precedente", "mean-4w": "media 4 settimane",
             "flat-28d": "media 28 giorni", "seasonal-ratio": "profilo stagionale"}.get(base, base)
-    return name + (" + meteo" if w else "") + (" + gas" if g else "")
+    words = {"co2": "CO2", "macro": "tassi e inflazione"}
+    return name + "".join(f" + {words.get(t, t)}" for t in F.TAGS if t in tags)
 
 
 def load_solar_config(p: Profile):

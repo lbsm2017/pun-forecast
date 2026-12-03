@@ -322,19 +322,6 @@ tr.best .tag{color:var(--accInk)}
   }
   function series(rows) { return rows.map(function (r) { return { x: dn(r.d), v: r.v }; }); }
   function fseries(rows) { return rows.map(function (r) { return { x: dn(r.d), q05: r.q05, q50: r.q50, q95: r.q95 }; }); }
-  /* medie di 7 giorni (le settimane reali finiscono oggi, quelle previste partono domani) */
-  function weeks(rows, keys, fromEnd) {
-    var out = [], n = rows.length, i;
-    var push = function (ch) {
-      if (ch.length < 4) return;
-      var o = { x: mean(ch.map(function (r) { return dn(r.d); })) };
-      keys.forEach(function (k) { o[k] = mean(pluck(ch, k)); });
-      out.push(o);
-    };
-    if (fromEnd) { for (i = n; i > 0; i -= 7) push(rows.slice(Math.max(0, i - 7), i)); out.reverse(); }
-    else for (i = 0; i < n; i += 7) push(rows.slice(i, i + 7));
-    return out;
-  }
   function endTxt(end, when) {
     return when + ' mediana ' + f3(end.q50) + ', intervallo 90% ' + f3(end.q05) + ' – ' + f3(end.q95) + '.';
   }
@@ -373,18 +360,20 @@ tr.best .tag{color:var(--accInk)}
           label: 'Prezzo medio giornaliero in €/kWh: ultimi ' + h.length + ' giorni reali (' + dm(h[0].d) + ' – ' + dm(h[h.length - 1].d) +
             ') e previsione fino al ' + dm(end.d) + '. Oggi ' + f3(D.today_mean) + '. ' + endTxt(end, o[5] + ' (' + dm(end.d) + '):') } });
     });
-    // 4) 12 mesi: medie settimanali (le medie giornaliere su un anno sono troppo fitte per leggerle)
-    if (hist.length >= 7 && f365.length >= 7) {
-      var a = weeks(hist, ['v'], true), f = weeks(f365, ['q05', 'q50', 'q95'], false);
+    // 4) 12 mesi: medie giornaliere (ultimi 12 mesi reali + previsione giornaliera a 365 giorni)
+    if (hist.length && f365.length) {
+      var a = series(hist.slice(-365)), f = fseries(f365);
       var base = Math.max(Math.max.apply(null, pluck(a, 'v')), Math.max.apply(null, pluck(f, 'q50')));
       var top = Math.max.apply(null, pluck(f, 'q95')), cap = top > 2 * base ? 2 * base : 0;
-      var end = f365[f365.length - 1];
-      var note = 'Medie settimanali dei prezzi giornalieri. Oltre i 3 mesi la previsione non è verificata dal backtest: è solo indicativa.';
+      var end = f365[f365.length - 1], R = D.reliability;
+      var note = 'Medie giornaliere.';
+      if (R && R.mae_365_daily != null) note += ' Nel backtest (' + R.n_365 + ' previsioni a 12 mesi) l’errore medio sul prezzo giornaliero è ' +
+        f3(R.mae_365_daily) + ' €/kWh: a questo orizzonte la previsione indica la tendenza e la stagione, non il prezzo di un giorno preciso.';
       if (cap) note += ' Più avanti l’intervallo 90% esce dalla scala del grafico: arriva a ' + f3(top) + ' €/kWh.';
-      charts.push({ id: 'c365', title: 'Prossimi 12 mesi · media settimanale', note: note,
+      charts.push({ id: 'c365', title: 'Prossimi 12 mesi · media giornaliera', note: note,
         sp: { act: a, fc: f, xT: tT, cap: cap, ticks: monthTicks(a[0].x, f[f.length - 1].x),
-          label: 'Prezzo medio settimanale in €/kWh: ultimi 12 mesi reali e previsione indicativa fino al ' + dm(end.d) + '. ' +
-            endTxt(end, 'Ultimo giorno previsto:') } });
+          label: 'Prezzo medio giornaliero in €/kWh: ultimi 12 mesi reali e previsione fino al ' + dm(end.d) + '. ' +
+            endTxt(end, 'Ultimo giorno previsto (' + dm(end.d) + '):') } });
     }
   })();
 
@@ -536,9 +525,9 @@ tr.best .tag{color:var(--accInk)}
     var x = (F.F1.q50 - F.F23.q50) / F.F23.q50;
     var cmp = Math.round(Math.abs(x) * 100) === 0 ? 'In media F1 e F2/F3 hanno un prezzo previsto simile.'
       : 'In media la fascia F1 è prevista il ' + pct(x) + (x > 0 ? ' più cara' : ' più economica') + ' di F2/F3.';
-    return '<h2 class="eyebrow">Fasce F1 e F2/F3 · prossimi 30 giorni</h2><div class="blocks b2">' +
+    return '<h2 class="eyebrow">Fasce F1 e F2/F3 · prossimi 7 giorni</h2><div class="blocks b2">' +
       one('F1', 'feriali 8–19', F.F1) + one('F2/F3', 'sere, notti, weekend', F.F23) + '</div>' +
-      '<div class="expl"><p>' + cmp + '</p><p class="muted">F1: lunedì–venerdì dalle 8 alle 19. F2/F3: sere, notti, weekend e festivi. Valori medi previsti con intervallo al 90%.</p></div>';
+      '<div class="expl"><p>' + cmp + '</p><p class="muted">F1: lunedì–venerdì dalle 8 alle 19. F2/F3: sere, notti, weekend e festivi. Medie orarie da domani a fra 7 giorni (prezzi definitivi dove già pubblicati), con intervallo al 90%.</p></div>';
   }
 
   function weekHtml() {
@@ -635,7 +624,7 @@ tr.best .tag{color:var(--accInk)}
     if (!m) return '';
     if (MODEL_IT[m]) return MODEL_IT[m];
     var p = m.split('+'), b = p[0].replace(/^timestral-(\w+)$/, function (_, s) { return 'Timestral-' + s.toUpperCase(); });
-    return b + (p.length > 1 ? ' con ' + joinIt(p.slice(1)) : '');
+    return b + (p.length > 1 ? ' con ' + joinIt(p.slice(1).map(function (t) { return { co2: 'CO2', macro: 'tassi e inflazione BCE' }[t] || t; })) : '');
   }
   function covOf(m) { return (m || '').split('+').slice(1); }
 
@@ -657,6 +646,13 @@ tr.best .tag{color:var(--accInk)}
         s += '. Oggi i dati ' + esc(joinIt(miss)) + ' non erano disponibili: nel backtest il migliore era ' + esc(modelName(R.picked));
       }
       s += '.</p>';
+    }
+    if (R.models && R.month_mae) {
+      var M = R.models;
+      s += '<p>Orizzonti più lunghi, un modello per ciascuno: 30 giorni e 3 mesi con ' + esc(modelName(M.d30)) +
+        (M.d90 !== M.d30 ? ' e ' + esc(modelName(M.d90)) : '') + ' sulle medie giornaliere, 12 mesi con ' + esc(modelName(M.d365)) + '. Errore medio sulla media giornaliera nei prossimi 30 giorni: <span class="num">' + f3(R.mae_30_daily) +
+        '</span> €/kWh; sulla media del terzo mese: <span class="num">' + f3(R.month_mae[2]) + '</span> €/kWh' +
+        (R.mae_365_daily != null ? '; sul prezzo medio giornaliero nei 12 mesi: <span class="num">' + f3(R.mae_365_daily) + '</span> €/kWh' : '') + '.</p>';
     }
     if (R.figures_of && R.figures_of !== R.model) {
       s += '<p class="muted">Il modello in uso non è nel backtest: le cifre qui sopra si riferiscono a ' + esc(modelName(R.figures_of)) + '.</p>';

@@ -7,9 +7,10 @@ import pandas as pd
 import pytest
 
 from pun import backtest as BT
+from pun import forecast as F
 
 TZ = "Europe/Rome"
-HOURLY_KEYS = {"mae_1", "mae_7", "mae_30", "daily_mae_30", "coverage90", "hit6", "n", "seconds"}
+HOURLY_KEYS = {"mae_1", "mae_7", "coverage90", "hit6", "n", "seconds"}
 DAILY_KEYS = {"mae_30", "mae_90", "month1_mae", "month2_mae", "month3_mae", "coverage90", "n", "seconds"}
 
 
@@ -86,7 +87,7 @@ def test_hourly_origins(hourly_prices):
     assert ends == sorted(ends)
     for e in ends:
         assert s.index[e + 1].hour == 0 and s.index[e + 1].minute == 0
-        assert len(s) - (e + 1) >= BT.H30
+        assert len(s) - (e + 1) >= BT.H7
     gaps = np.diff([s.index[e + 1].normalize().tz_localize(None) for e in ends])
     assert all(g == pd.Timedelta(days=7) for g in gaps)
 
@@ -118,7 +119,7 @@ def test_run_hourly_naive_week_is_exact_on_weekly_series(weekly_periodic):
     res = BT.run_hourly(weekly_periodic, ["naive-week"], n_origins=3, min_context=24 * 60)
     r = res["naive-week"]
     assert r["n"] == 3
-    assert r["mae_30"] == pytest.approx(0, abs=1e-6)
+    assert r["mae_7"] == pytest.approx(0, abs=1e-6)
     assert r["hit6"] == 1.0
 
 
@@ -135,6 +136,22 @@ def test_run_daily_baselines(daily_prices):
     assert res["seasonal-ratio"]["mae_90"] < res["flat-28d"]["mae_90"]
 
 
+def test_run_daily_one_year_horizon(daily_prices):
+    models = ["flat-28d", "seasonal-ratio"]
+    res = BT.run_daily(daily_prices, models, n_origins=4, step_days=28, horizon=365)
+    _check_common(res, models, DAILY_KEYS | {"mae_365", "quarter1_mae", "quarter2_mae", "quarter3_mae",
+                                               "quarter4_mae"})
+    assert all(res[m]["n"] == 4 for m in models)
+    # il ciclo annuale è forte: a 12 mesi il profilo stagionale batte la media costante
+    assert res["seasonal-ratio"]["mae_365"] < res["flat-28d"]["mae_365"]
+
+
+def test_pick_can_exclude_models():
+    results = {"flat": {"mae_365": 1.0}, "seasonal": {"mae_365": 2.0}}
+    assert BT.pick(results, "mae_365") == "flat"
+    assert BT.pick(results, "mae_365", {"flat"}) == "seasonal"
+
+
 # ---------------------------------------------------------------------- pick
 
 def test_pick_returns_minimum():
@@ -142,3 +159,73 @@ def test_pick_returns_minimum():
                "c": {"mae_7": 4.0, "mae_90": 2.0}}
     assert BT.pick(results, "mae_7") == "b"
     assert BT.pick(results, "mae_90") == "a"
+
+
+# ------------------------------------------------------- ripresa del backtest
+
+def test_run_hourly_resumes_from_finished_models(hourly_prices):
+    saved = {}
+    full = BT.run_hourly(hourly_prices, ["naive-week", "mean-4w"], n_origins=3,
+                         on_model=lambda m, r: saved.setdefault(m, r))
+    assert set(saved) == {"naive-week", "mean-4w"}
+    # il modello già fatto non si ricalcola: si riprende il risultato salvato
+    fake = dict(saved["naive-week"], mae_7=-1.0)
+    calls, ticks = [], []
+    reg = dict(F.HOURLY)
+    reg["naive-week"] = lambda *a: calls.append(a)
+    res = BT.run_hourly(hourly_prices, ["naive-week", "mean-4w"], n_origins=3, registry=reg,
+                        done={"naive-week": fake}, progress=lambda i, n, m: ticks.append((i, n, m)))
+    assert calls == [] and res["naive-week"]["mae_7"] == -1.0
+    assert res["mean-4w"]["mae_7"] == full["mean-4w"]["mae_7"]
+    assert ticks[0] == (3, 6, "mean-4w")  # la barra parte dopo i modelli già fatti
+
+
+def test_run_daily_resumes_from_finished_models(daily_prices):
+    saved = {}
+    BT.run_daily(daily_prices, ["flat-28d"], n_origins=2, on_model=lambda m, r: saved.setdefault(m, r))
+    res = BT.run_daily(daily_prices, ["flat-28d", "seasonal-ratio"], n_origins=2, done=saved)
+    assert res["flat-28d"] == saved["flat-28d"] and "seasonal-ratio" in res
+
+
+def test_checkpoint_only_for_same_data(tmp_path):
+    from pun.build import Checkpoint
+
+    path = tmp_path / "backtest-local.partial.json"
+    key = {"version": 3, "quick": False, "prices_until": "2026-12-04T23:00:00+01:00"}
+    ck = Checkpoint(path, key)
+    assert ck.n == 0
+    ck.hooks("hourly")["on_model"]("naive-week", {"mae_7": 1.0})
+    assert Checkpoint(path, key).hooks("hourly")["done"] == {"naive-week": {"mae_7": 1.0}}
+    # prezzi nuovi: emissioni diverse, si riparte da zero
+    assert Checkpoint(path, key | {"prices_until": "2026-12-05T23:00:00+01:00"}).n == 0
+    path.write_text("{rovinato", encoding="utf-8")
+    assert Checkpoint(path, key).n == 0
+    ck.clear()
+    assert not path.exists()
+
+
+def test_old_backtest_is_reread_on_current_hourly_candidates(tmp_path):
+    """Backtest con varianti orarie tolte il 2026-12-03: si risceglie tra i candidati attuali."""
+    from pun import build as Bd
+
+    def h(mae):
+        return {"mae_1": mae, "mae_7": mae, "coverage90": 0.9, "hit6": 0.8, "n": 26, "seconds": 1.0}
+
+    def d(mae):
+        return {"mae_30": mae, "mae_90": mae, "mae_365": mae, "coverage90": 0.9, "n": 24, "seconds": 1.0}
+
+    daily = {"seasonal-ratio": d(20.0), "flat-28d": d(25.0), "timestral-28m+gas": d(15.0)}
+    bt = {"version": Bd.BT_VERSION, "as_of": "2026-12-03",
+          "hourly": {"naive-week": h(23.6), "timestral-209m+meteo": h(16.83),
+                     "timestral-209m+meteo+gas+co2": h(16.79)},
+          "daily": daily, "daily365": daily,
+          "models": {"h7": "timestral-209m+meteo+gas+co2", "d30": "timestral-28m+gas",
+                     "d90": "timestral-28m+gas", "d365": "timestral-28m+gas"}}
+    path = tmp_path / "backtest-local.json"
+    import json
+    path.write_text(json.dumps(bt), encoding="utf-8")
+    got = Bd.load_backtest(path)
+    assert got["models"]["h7"] == "timestral-209m+meteo"
+    assert got["models"]["d30"] == "timestral-28m+gas"  # giornaliero invariato
+    assert [r["model"] for r in got["ranking"]["h7"]] == ["timestral-209m+meteo", "naive-week"]
+    assert "timestral-209m+meteo+gas+co2" not in got["hourly"]

@@ -8,9 +8,10 @@ prezzo fisso**.
 
 La pagina mostra:
 
-- previsione **oraria** a 1, 7 e 30 giorni;
-- previsione a **3 mesi** e **12 mesi** su medie giornaliere (oltre i 3 mesi
-  non è verificata dal backtest: è indicativa);
+- un modello per orizzonte, ciascuno scelto dal proprio backtest:
+  **7 giorni** ora per ora, **30 giorni**, **3 mesi** e **12 mesi** sulle
+  medie giornaliere;
+- medie per fascia F1 e F2/F3 nei prossimi 7 giorni;
 - per ogni previsione un **intervallo al 90%** (il prezzo dovrebbe cadere lì
   dentro 9 volte su 10);
 - per **domani**: se i prezzi definitivi del mercato del giorno prima sono già
@@ -53,24 +54,40 @@ uv run pun build --profile local             # pagina privata in data/out/
 Con `make` installato bastano le scorciatoie del `Makefile` (`make help` le
 elenca): `make run` (pagina locale: scarica in parallelo prezzi, meteo, gas e
 produzione fotovoltaica, lancia Timestral e rigenera `data/out/index.html`),
-`make public`, `make backtest` (locale, circa un'ora), `make test`. In console
+`make public`, `make backtest` (locale, lungo), `make ranking`, `make test`. In console
 si vedono le fasi, l'avanzamento di ogni download e, alla fine, il link
 cliccabile alla pagina.
 
-`pun build` rifà da solo il backtest se manca o ha più di 7 giorni
-(`--max-backtest-age`). Il primo avvio scarica lo storico dei prezzi dal 2015
-e i pesi del modello, quindi è lento; i lanci successivi usano la cache in
-`data/cache/`.
+`pun build` fa da solo il backtest se manca o è di una versione precedente.
+La pagina pubblica lo rifà anche quando ha più di 7 giorni; la pagina locale
+no, perché il backtest completo dura ore: lo rifai tu con `make backtest`
+(`make run` avvisa quando ha più di 7 giorni; `--max-backtest-age` per
+cambiare). Se interrompi il backtest, il lancio successivo riparte dai modelli
+mancanti, purché i prezzi non siano cambiati nel frattempo. Il primo avvio
+scarica lo storico dei prezzi dal 2015 e i pesi del modello, quindi è lento.
+Poi la cache in `data/cache/` è incrementale e ogni lancio scarica solo i dati
+nuovi:
+
+- prezzi: solo i giorni mancanti del mese in corso, e nulla se la cache ha già
+  l'ultimo giorno pubblicabile (domani dopo le 12:30, altrimenti oggi);
+- meteo osservato: solo gli ultimi giorni, al massimo una volta al giorno;
+- previsione meteo, gas e produzione fotovoltaica: al massimo una volta l'ora.
+
+In console ogni fonte dice quante richieste ha fatto ("tutto in cache" se
+nessuna).
 
 ## Come funziona
 
 - **Modello**: [Timestral](https://github.com/mistralai/timestral) di Mistral
   AI, usato zero-shot (senza addestramento) su CPU. Contesto orario dal 2023,
   contesto giornaliero dal 2015.
-- **Confronto con metodi semplici**: un backtest sugli ultimi mesi confronta
-  Timestral con alcune baseline: "uguale alla settimana scorsa", media delle
-  ultime 4 settimane, media degli ultimi 28 giorni, profilo stagionale.
-  Viene usato automaticamente il metodo con l'errore più basso.
+- **Confronto con metodi semplici**: per ogni orizzonte un backtest confronta
+  Timestral (28M e 209M) con baseline semplici: "uguale alla settimana
+  scorsa" e media di 4 settimane (7 giorni orario), media di 28 giorni e
+  profilo stagionale (30 giorni, 3 mesi, 12 mesi). Per ogni orizzonte viene
+  usato automaticamente il metodo con l'errore più basso; a 12 mesi la media
+  costante resta solo come riferimento, perché una linea piatta non dice
+  nulla sulla stagione.
 - **Meteo** ([Open-Meteo](https://open-meteo.com)): temperatura, radiazione e
   vento di un capoluogo per zona (Nord Milano, Centro-Nord Bologna, Centro-Sud
   Roma, Sud Napoli, Calabria Catanzaro, Sicilia Palermo, Sardegna Cagliari;
@@ -78,8 +95,18 @@ e i pesi del modello, quindi è lento; i lanci successivi usano la cache in
   aiuta: al 2026-11-17 ha ridotto l'errore a 7 giorni di circa il 7%, ma quel
   backtest usa il meteo reale al posto delle previsioni, quindi il guadagno
   vero è minore (stima 3–5%).
-- **Gas** (TTF via yfinance): solo nel flusso locale; nel backtest aggiunge
-  quasi nulla.
+- **Gas, CO2, tassi e inflazione** (solo flusso locale, per ora): gas TTF e
+  quota CO2 EUA (ETC `CO2.L`) via yfinance, tasso BCE sui depositi e inflazione
+  Italia dal [ECB Data Portal](https://data.ecb.europa.eu) (pubblico, senza
+  chiave). Entrano come covariate "passate" (note solo fino al giorno della
+  previsione): gas e CO2 nel modello orario, tutte e quattro nei modelli a 30
+  giorni, 3 mesi e 12 mesi. Restano solo se il backtest migliora.
+- **Classifica**: `make ranking` (o `uv run pun ranking --profile local`)
+  stampa per ogni orizzonte i modelli dal migliore al peggiore, con l'errore
+  medio e il guadagno sulla baseline; la stessa classifica chiude `make backtest`.
+- **CPU**: Timestral usa metà dei core e il processo gira a priorità bassa,
+  così il PC resta usabile durante il backtest. `PUN_THREADS=n` sceglie n core,
+  `PUN_THREADS=0` li usa tutti (lo fa il workflow di GitHub).
 - **Affidabilità**: la pagina riporta i risultati del backtest, tra cui quante
   delle 6 ore più economiche vengono indovinate e quante volte il prezzo reale
   cade nell'intervallo al 90%.
@@ -101,10 +128,15 @@ nel repository né nella pagina pubblica.
 3. Nella scheda Actions abilita i workflow (nei fork sono disattivati) e lancia
    a mano "Previsione PUN giornaliera" (*Run workflow*).
 
-Poi il workflow `.github/workflows/daily.yml` gira ogni giorno alle 13:00 UTC
-(14:00 ora solare, 15:00 ora legale) e di nuovo alle 15:30 UTC, per prendere i
-prezzi definitivi se sono usciti in ritardo; se fallisce, riprova una volta
-dopo 10 minuti. GitHub sospende i workflow pianificati dei repository senza attività
+Poi il workflow `.github/workflows/daily.yml` aggiorna la pagina ogni giorno
+appena escono i prezzi di domani: tra le 10 e le 16 UTC un controllo leggero
+(`pun/freshness.py`, pochi secondi) gira ogni 10 minuti e fa partire dati,
+previsione e pubblicazione solo quando i prezzi della zona Nord sono su
+Energy-Charts e la pagina non li ha ancora. Se alle 16:00 (ora italiana) i
+prezzi non ci sono, la pagina si rifà comunque con la previsione e di nuovo
+quando arrivano. Se il build fallisce, riprova una volta dopo 10 minuti. Con un
+dominio personalizzato imposta la variabile del repository `PAGE_URL`
+(Settings → Secrets and variables → Actions → Variables). GitHub sospende i workflow pianificati dei repository senza attività
 da 60 giorni: in quel caso riattivalo dalla scheda Actions.
 
 ## Dati e licenze
@@ -132,8 +164,10 @@ il margine del venditore.
 ## English
 
 **Previsione PUN** is a daily forecast of the Italian wholesale electricity
-price (PUN) for households: hourly forecasts for 1, 7 and 30 days and daily
-averages for 3 months, each with a 90% interval. It shows which hours and
+price (PUN) for households, with one model per horizon, each picked by its
+own backtest: 7 days hourly; 30 days, 3 months and 12 months on daily
+averages, each with a 90% interval. The local cache is
+incremental: each run downloads only new data. It shows which hours and
 days are cheaper and helps compare against fixed-price offers. "Tomorrow" shows the
 official day-ahead prices once published (~13:00); the forecast starts the
 day after.
@@ -160,6 +194,8 @@ day after.
   surplus and battery-full hours for today and the next 3 days.
 - **Your own copy**: fork, set Settings → Pages → Source to "GitHub Actions",
   enable Actions and run the workflow manually.
+  The workflow then checks every 10 minutes (10:00–16:00 UTC) and rebuilds
+  the page as soon as tomorrow's IT-North prices are on Energy-Charts.
 - **Licences**: code Apache-2.0. Timestral weights are under a "Modified MIT"
   licence (not for companies above USD 20M monthly revenue) and are downloaded
   from Hugging Face at runtime. The repository contains no data.

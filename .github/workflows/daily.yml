@@ -1,33 +1,63 @@
-# Costruisce ogni giorno la pagina pubblica (profilo "public") e la pubblica
-# su GitHub Pages con un deploy diretto: niente branch gh-pages, i file
-# generati non vengono mai committati.
+# Costruisce la pagina pubblica (profilo "public") appena escono i prezzi di
+# domani e la pubblica su GitHub Pages con un deploy diretto: niente branch
+# gh-pages, i file generati non vengono mai committati.
+#
+# Un controllo leggero (pun/freshness.py, solo python3 del runner) gira ogni 10
+# minuti nella finestra in cui escono gli esiti del mercato del giorno prima
+# (~13:00 ora italiana) e fa partire il build solo se serve:
+#   - pagina già aggiornata con i prezzi di domani → niente (e nessuna richiesta
+#     a Energy-Charts);
+#   - prezzi di domani della zona Nord su Energy-Charts → build subito;
+#   - dalle 16:00 italiane, se i prezzi tardano e la pagina è di ieri → build con
+#     la previsione; quando i prezzi arrivano, un controllo successivo la rifà.
 name: Previsione PUN giornaliera
 
 on:
   schedule:
-    # 13:00 UTC = 14:00 ora solare italiana (15:00 con l'ora legale),
-    # dopo la pubblicazione degli esiti del mercato del giorno prima (~13:00).
-    - cron: "0 13 * * *"
-    # Secondo giro: se gli esiti sono usciti in ritardo, "domani" passa da
-    # previsione a prezzi definitivi.
-    - cron: "30 15 * * *"
-  workflow_dispatch:
+    # 10:02–15:52 UTC ogni 10 minuti = 11:02–16:52 ora solare, 12:02–17:52 ora
+    # legale. Minuti non tondi: a inizio ora GitHub ritarda i job pianificati.
+    - cron: "2,12,22,32,42,52 10-15 * * *"
+  workflow_dispatch:   # lancio manuale: rifà sempre la pagina
 
 permissions:
   contents: read
 
+# un solo run alla volta: i controlli che arrivano durante un build aspettano
+# (e quelli rimasti in coda vengono sostituiti dal più recente)
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Serve rifare la pagina?
+        id: check
+        env:
+          # indirizzo della pagina: variabile del repository PAGE_URL (es. dominio
+          # personalizzato), altrimenti https://<utente>.github.io/<repository>/
+          PAGE_URL: ${{ vars.PAGE_URL }}
+          FORCE: ${{ github.event_name != 'schedule' && '--force' || '' }}
+        run: |
+          url="${PAGE_URL:-https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/}"
+          python3 -m pun.freshness --page-url "$url" $FORCE
+
   build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     # il backtest settimanale (timestral-209m+meteo) richiede ~47 min di CPU
     timeout-minutes: 120
     env:
       TZ: Europe/Rome           # "oggi" e "domani" nel fuso italiano
       PYTHONUNBUFFERED: "1"
+      PUN_THREADS: "0"          # runner dedicato: tutti i core
     steps:
       - uses: actions/checkout@v7
 
@@ -69,7 +99,7 @@ jobs:
         continue-on-error: true
         run: uv run pun build --profile public --out site
 
-      # I prezzi del giorno dopo a volte escono in ritardo o la fonte non
+      # Una fonte (Energy-Charts, Open-Meteo, Hugging Face) a volte non
       # risponde: aspetta 10 minuti e riprova una volta.
       - name: Riprova dopo 10 minuti
         if: steps.build.outcome == 'failure'

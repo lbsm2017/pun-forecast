@@ -56,7 +56,13 @@ def _chunks(start: date, end: date):
         y += 1
 
 
+CALLS = 0  # richieste fatte a Energy-Charts (per il riepilogo in console)
+PUBLISH_HOUR = 12.5  # esiti del giorno prima (MGP) pubblicati verso le 13: prima delle 12:30 domani non c'è
+
+
 def _ec_request(bzn: str, start: date, end: date, retries: int = 6) -> dict:
+    global CALLS
+    CALLS += 1
     params = {"bzn": bzn, "start": start.isoformat(), "end": end.isoformat()}
     wait = 10.0
     for attempt in range(retries):
@@ -77,29 +83,64 @@ def _ec_request(bzn: str, start: date, end: date, retries: int = 6) -> dict:
     raise SourceError(f"Energy-Charts {bzn} {start}..{end}: {err}")
 
 
+def published_until(now: datetime) -> date:
+    """Ultimo giorno che può già avere prezzi: domani dopo le 12:30 (ora italiana), altrimenti oggi."""
+    now = pd.Timestamp(now)
+    now = now.tz_localize(TZ) if now.tz is None else now.tz_convert(TZ)
+    d = now.date()
+    return d + timedelta(days=1) if now.hour + now.minute / 60 >= PUBLISH_HOUR else d
+
+
+def _last_day(payload: dict) -> date | None:
+    """Giorno (ora italiana) dell'ultimo prezzo presente."""
+    ts = [t for t, v in zip(payload.get("unix_seconds") or [], payload.get("price") or []) if v is not None]
+    return pd.Timestamp(max(ts), unit="s", tz="UTC").tz_convert(TZ).date() if ts else None
+
+
+def _merge(old: dict, new: dict) -> dict:
+    d = dict(zip(old.get("unix_seconds") or [], old.get("price") or []))
+    d.update((t, v) for t, v in zip(new.get("unix_seconds") or [], new.get("price") or []) if v is not None)
+    ts = sorted(d)
+    return {"unix_seconds": ts, "price": [d[t] for t in ts]}
+
+
+def _complete(cached: dict, m1: date, need: date) -> bool:
+    """La cache basta se arriva all'ultimo giorno pubblicabile, o se è stata salvata a
+    periodo chiuso (file senza "fetched": vecchio formato, salvato solo a periodo chiuso)."""
+    last = _last_day(cached)
+    if last is not None and last >= need:
+        return True
+    fetched = cached.get("fetched")
+    return fetched is None or date.fromisoformat(fetched) > m1 + timedelta(days=2)
+
+
 def energy_charts(bzn: str, start: date, end: date, cache_dir: Path | None = None,
-                  pause: float = 3.0) -> pd.Series:
+                  pause: float = 3.0, now: datetime | None = None) -> pd.Series:
     """Prezzi orari (€/MWh) per una zona, indice orario tz-aware Europe/Rome.
 
-    Scarica per anni (passato) e mesi (anno in corso) con una pausa tra le
-    richieste (il servizio limita il traffico) e salva in cache i periodi
-    chiusi, così i lanci successivi scaricano solo il mese corrente.
+    Scarica per anni (passato) e mesi (anno in corso), con una pausa dopo ogni
+    richiesta (il servizio limita il traffico). La cache è incrementale: si
+    chiede solo la coda mancante, e niente se la cache ha già l'ultimo giorno
+    pubblicabile (domani dopo le 12:30, altrimenti oggi).
     """
-    today = date.today()
+    now = now or datetime.now()
+    today = pd.Timestamp(now).date()
+    avail = published_until(now)
     parts = []
     for m0, m1, key in _chunks(start, end):
-        if m1 < start:
+        if m1 < start or avail < m0:  # periodo senza prezzi pubblicati (es. il mese prossimo)
             continue
-        closed = m1 < today - timedelta(days=2)
         cache = cache_dir / "energy-charts" / bzn / f"{key}.json" if cache_dir else None
-        if cache and closed and cache.exists():
-            payload = json.loads(cache.read_text())
+        cached = json.loads(cache.read_text()) if cache and cache.exists() else None
+        if cached is not None and _complete(cached, m1, min(m1, avail)):
+            payload = cached
         else:
+            since = max(m0, _last_day(cached) or m0) if cached else m0
             # +2 giorni: include i prezzi di domani appena pubblicati
-            payload = _ec_request(bzn, m0, min(m1, today + timedelta(days=2)))
-            if cache and closed:
+            payload = _merge(cached or {}, _ec_request(bzn, since, min(m1, today + timedelta(days=2))))
+            if cache:
                 cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_text(json.dumps(payload))
+                cache.write_text(json.dumps(payload | {"fetched": today.isoformat()}))
             time.sleep(pause)
         if not payload.get("unix_seconds"):
             continue

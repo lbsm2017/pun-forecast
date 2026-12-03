@@ -6,8 +6,10 @@ Si usano solo se il backtest dice che migliorano la previsione (vedi build.run_b
   Storico dall'archivio (una richiesta per città e anno, anni chiusi in cache),
   futuro dalla previsione a 16 giorni; oltre, climatologia (media per giorno
   dell'anno e ora degli anni passati). Una città ("capoluogo") per zona di mercato.
-- Gas: chiusura giornaliera TTF (`TTF=F`) da yfinance, solo flusso locale e uso
-  personale; covariata "passata" (nota solo fino all'emissione).
+- Gas e CO2: chiusure giornaliere da yfinance, solo flusso locale e uso personale;
+  covariate "passate" (note solo fino all'emissione). Gas: TTF (`TTF=F`, €/MWh).
+  CO2: ETC SparkChange Physical Carbon EUA (`CO2.L`, in euro, dal 2021-10), coperto da
+  quote EUA: segue il prezzo della quota (circa €/t).
 
 Tutte le covariate sono standardizzate (z-score sul contesto) prima di passarle al modello.
 """
@@ -33,6 +35,8 @@ VARS = ("temperature_2m", "shortwave_radiation", "wind_speed_100m")
 WEATHER_START = date(2019, 1, 1)  # contesto orario dal 2023 + qualche anno per la climatologia
 FORECAST_DAYS = 16
 PAUSE = 3.0  # un anno di 3 variabili "pesa" ~26 chiamate: 3 s restano sotto il limite di 600/minuto
+FORECAST_MAX_AGE_S = 3600  # previsione meteo e chiusure gas: in cache per un'ora
+CALLS = {"open-meteo": 0, "yfinance": 0}  # richieste fatte (per il riepilogo in console)
 TZ = "Europe/Rome"
 
 CITIES = {  # (latitudine, longitudine)
@@ -75,6 +79,7 @@ def _get_json(url: str, params: dict, retries: int = 5, wait: float = 5.0) -> di
     ("Unexpected error while streaming data"): si riprova.
     """
     err = "nessun tentativo"
+    CALLS["open-meteo"] += 1
     for _ in range(retries):
         try:
             r = requests.get(url, params=params, timeout=90, headers={"User-Agent": USER_AGENT})
@@ -112,39 +117,77 @@ def _params(city: str) -> dict:
     return {"latitude": lat, "longitude": lon, "hourly": ",".join(VARS), "timezone": "UTC"}
 
 
-def city_history(city: str, start: date, cache_dir: Path | None, pause: float = PAUSE) -> pd.DataFrame:
-    """Meteo osservato orario (UTC) di una città, da `start` a oggi. Anni chiusi in cache."""
-    today = date.today()
+def _last_valid_day(payload: dict) -> date | None:
+    h = payload.get("hourly") or {}
+    t = [x for i, x in enumerate(h.get("time") or []) if any((h.get(v) or [None] * (i + 1))[i] is not None
+                                                             for v in VARS)]
+    return date.fromisoformat(t[-1][:10]) if t else None
+
+
+def _merge_hourly(old: dict, new: dict) -> dict:
+    """Unisce due risposte orarie: valgono le ore nuove con almeno un valore."""
+    rows = {}
+    for payload, skip_empty in ((old, False), (new, True)):
+        h = payload.get("hourly") or {}
+        for i, t in enumerate(h.get("time") or []):
+            vals = [(h.get(v) or [None] * (i + 1))[i] for v in VARS]
+            if not (skip_empty and all(x is None for x in vals)):
+                rows[t] = vals
+    ts = sorted(rows)
+    return {"hourly": {"time": ts} | {v: [rows[t][j] for t in ts] for j, v in enumerate(VARS)}}
+
+
+def city_history(city: str, start: date, cache_dir: Path | None, pause: float = PAUSE,
+                 today: date | None = None) -> pd.DataFrame:
+    """Meteo osservato orario (UTC) di una città, da `start` a oggi.
+
+    Cache incrementale per anno: un anno chiuso non si scarica più; per l'anno in corso
+    si chiede al massimo una volta al giorno la coda (ultimi 10 giorni già in cache,
+    perché l'archivio completa i giorni recenti con qualche giorno di ritardo)."""
+    today = today or date.today()
     parts = []
     for y in range(start.year, today.year + 1):
-        closed = date(y, 12, 31) < today - timedelta(days=10)  # l'archivio ha qualche giorno di ritardo
+        y1 = date(y, 12, 31)
         cache = cache_dir / "open-meteo" / city / f"{y}.json" if cache_dir else None
-        if cache and closed and cache.exists():
-            payload = json.loads(cache.read_text())
+        cached = json.loads(cache.read_text()) if cache and cache.exists() else None
+        fetched = cached.get("fetched") if cached else None
+        # file senza "fetched": vecchio formato, salvato solo ad anno chiuso
+        if cached is not None and (fetched is None or date.fromisoformat(fetched) > y1 + timedelta(days=10)
+                                   or fetched == today.isoformat()):
+            payload = cached
         else:
-            p = _params(city) | {"start_date": f"{y}-01-01", "end_date": min(date(y, 12, 31), today).isoformat()}
-            payload = _get_json(ARCHIVE_URL, p)
-            if cache and closed:
+            last = _last_valid_day(cached) if cached else None
+            since = max(date(y, 1, 1), last - timedelta(days=10)) if last else date(y, 1, 1)
+            p = _params(city) | {"start_date": since.isoformat(), "end_date": min(y1, today).isoformat()}
+            payload = _merge_hourly(cached or {}, _get_json(ARCHIVE_URL, p))
+            if cache:
                 cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_text(json.dumps(payload))
+                cache.write_text(json.dumps(payload | {"fetched": today.isoformat()}))
             time.sleep(pause)
         parts.append(_frame(payload))
     df = pd.concat(parts)
     return df[~df.index.duplicated(keep="last")].sort_index()
 
 
-def city_forecast(city: str) -> pd.DataFrame:
-    """Previsione Open-Meteo (16 giorni) più gli ultimi 14 giorni, che l'archivio non ha ancora."""
-    p = _params(city) | {"forecast_days": FORECAST_DAYS, "past_days": 14}
-    return _frame(_get_json(FORECAST_URL, p))
+def city_forecast(city: str, cache_dir: Path | None = None, pause: float = PAUSE) -> pd.DataFrame:
+    """Previsione Open-Meteo (16 giorni) più gli ultimi 14 giorni, che l'archivio non ha ancora.
+    In cache per un'ora: i modelli meteo si aggiornano poche volte al giorno."""
+    cache = cache_dir / "open-meteo" / city / "forecast.json" if cache_dir else None
+    if cache and cache.exists() and time.time() - cache.stat().st_mtime < FORECAST_MAX_AGE_S:
+        return _frame(json.loads(cache.read_text()))
+    payload = _get_json(FORECAST_URL, _params(city) | {"forecast_days": FORECAST_DAYS, "past_days": 14})
+    if cache:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(payload))
+    time.sleep(pause)
+    return _frame(payload)
 
 
 def city_weather(city: str, start: date, cache_dir: Path | None, forecast: bool = False,
                  pause: float = PAUSE) -> pd.DataFrame:
     wx = city_history(city, start, cache_dir, pause)
     if forecast:
-        wx = wx.combine_first(city_forecast(city))  # l'osservato prevale
-        time.sleep(pause)
+        wx = wx.combine_first(city_forecast(city, cache_dir, pause))  # l'osservato prevale
     return wx.dropna(how="all")
 
 
@@ -203,23 +246,70 @@ def _clim_at(clim: pd.DataFrame, idx: pd.DatetimeIndex) -> np.ndarray:
 
 # ------------------------------------------------------------------- gas TTF
 
-def ttf_daily(start: date) -> pd.Series | None:
-    """Chiusure giornaliere TTF (€/MWh) indicizzate per data di contrattazione; None se non disponibili."""
+def _ser(d: dict | None) -> pd.Series:
+    d = d or {}
+    return pd.Series(list(d.values()), index=pd.DatetimeIndex(list(d.keys())).as_unit("ns"),
+                     dtype="float64").sort_index()
+
+
+def _dict(s: pd.Series | None) -> dict:
+    return {} if s is None else {k.date().isoformat(): float(v) for k, v in s.items()}
+
+
+YF_SYMBOLS = {"ttf": ("TTF=F", "gas TTF"), "co2": ("CO2.L", "CO2 (EUA)")}
+
+
+def ttf_daily(start: date, cache_dir: Path | None = None) -> pd.Series | None:
+    """Chiusure giornaliere TTF (€/MWh); None se non disponibili."""
+    return yf_daily("ttf", start, cache_dir)
+
+
+def co2_daily(start: date, cache_dir: Path | None = None) -> pd.Series | None:
+    """Chiusure giornaliere della quota CO2 EUA (via ETC, circa € per tonnellata); None se non disponibili."""
+    return yf_daily("co2", start, cache_dir)
+
+
+def yf_daily(key: str, start: date, cache_dir: Path | None = None) -> pd.Series | None:
+    """Chiusure giornaliere in euro indicizzate per data di contrattazione; None se non disponibili.
+
+    Cache incrementale (data/cache/yfinance/<key>.json, chiusure in valuta originale): per
+    un'ora non si chiede nulla, poi solo le ultime due settimane."""
+    symbol, what = YF_SYMBOLS[key]
+    cache = cache_dir / "yfinance" / f"{key}.json" if cache_dir else None
+    cached = json.loads(cache.read_text()) if cache and cache.exists() else None
+    if cached and cached.get("start") == start.isoformat() \
+            and time.time() - cache.stat().st_mtime < FORECAST_MAX_AGE_S:
+        return to_eur(_ser(cached["ttf"]), cached["currency"], _ser(cached.get("eurusd")))
     try:
         import yfinance as yf  # opzionale: extra "local"
     except ImportError:
-        warn("yfinance non installato (uv sync --extra local): niente covariata gas")
+        warn(f"yfinance non installato (uv sync --extra local): niente {what}")
         return None
     try:
-        t = yf.Ticker("TTF=F")
-        s = _daily(t.history(start=start.isoformat(), interval="1d"))
+        ok = cached is not None and cached.get("start") == start.isoformat() and cached.get("ttf")
+        since = (max(_ser(cached["ttf"]).index).date() - timedelta(days=14)) if ok else start
+        CALLS["yfinance"] += 1
+        t = yf.Ticker(symbol)
+        s = _daily(t.history(start=since.isoformat(), interval="1d"))
         currency = (t.history_metadata or {}).get("currency")
         eurusd = None
         if currency == "USD":  # EURUSD=X = dollari per 1 euro
-            eurusd = _daily(yf.Ticker("EURUSD=X").history(start=start.isoformat(), interval="1d"))
-        return to_eur(s, currency, eurusd)
+            CALLS["yfinance"] += 1
+            eurusd = _daily(yf.Ticker("EURUSD=X").history(start=since.isoformat(), interval="1d"))
+        if ok and cached.get("currency") != currency:  # valuta cambiata: la cache non vale più
+            return yf_daily(key, start, None)
+        if ok:  # si aggiunge la coda; le chiusure nuove prevalgono
+            s = s.combine_first(_ser(cached["ttf"]))
+            if eurusd is not None:
+                eurusd = eurusd.combine_first(_ser(cached.get("eurusd")))
+        out = to_eur(s, currency, eurusd)
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"start": start.isoformat(), "currency": currency,
+                                         "ttf": _dict(s), "eurusd": _dict(eurusd)}))
+        return out
     except Exception as e:  # noqa: BLE001 - qualsiasi errore di yfinance: si procede senza gas
-        warn(f"gas TTF non disponibile ({e})")
+        warn(f"{what} non disponibile ({e})")
         return None
 
 
@@ -228,7 +318,7 @@ def _daily(h: pd.DataFrame) -> pd.Series:
     close = h["Close"].dropna()
     if close.empty:
         raise ValueError("serie vuota")
-    s = pd.Series(close.to_numpy(dtype="float64"), index=pd.DatetimeIndex(close.index.date))
+    s = pd.Series(close.to_numpy(dtype="float64"), index=pd.DatetimeIndex(close.index.date).as_unit("ns"))
     return s[~s.index.duplicated(keep="last")].sort_index()
 
 
@@ -242,7 +332,7 @@ def to_eur(price: pd.Series, currency: str | None, eurusd: pd.Series | None = No
             raise ValueError("prezzo in USD ma cambio EUR/USD non disponibile")
         fx = eurusd.reindex(eurusd.index.union(price.index)).ffill().bfill().reindex(price.index)
         return price / fx
-    raise ValueError(f"valuta del TTF inattesa: {currency!r}")
+    raise ValueError(f"valuta inattesa: {currency!r}")
 
 
 def gas_hourly(daily: pd.Series, index: pd.DatetimeIndex, issue: pd.Timestamp) -> np.ndarray:
@@ -261,6 +351,16 @@ def gas_hourly(daily: pd.Series, index: pd.DatetimeIndex, issue: pd.Timestamp) -
         return out
     first = out[~np.isnan(out)][0]
     return np.where(np.isnan(out), first, out)  # inizio contesto prima del primo dato noto
+
+
+def asof(known: pd.Series, points: pd.DatetimeIndex, cutoff: pd.Timestamp) -> np.ndarray:
+    """Per ogni punto, l'ultimo valore di `known` (indice = data da cui è noto) a min(punto, cutoff).
+    Prima del primo valore noto si usa il primo: il contesto lungo inizia prima di alcune serie."""
+    k = pd.DatetimeIndex(known.index).as_unit("ns").asi8
+    t = np.minimum(pd.DatetimeIndex(points).as_unit("ns").asi8, pd.Timestamp(cutoff).as_unit("ns").value)
+    pos = np.searchsorted(k, t, side="right") - 1
+    vals = known.to_numpy(dtype="float64")
+    return np.where(pos >= 0, vals[np.clip(pos, 0, None)], vals[0] if len(vals) else np.nan)
 
 
 # ------------------------------------------------------------- per il modello
@@ -282,7 +382,7 @@ class Covariates:
     """Dati delle covariate e regole su cosa è noto al momento dell'emissione.
 
     weather: meteo orario UTC (osservato; in produzione anche la previsione Open-Meteo).
-    gas: chiusure giornaliere TTF (indice = data di contrattazione).
+    gas, co2: chiusure giornaliere TTF e CO2 EUA (indice = data di contrattazione).
     weather_known_days: solo backtest. Le previsioni meteo archiviate non sono
         disponibili: si usa il meteo osservato fino al giorno di emissione + 15
         (come i 16 giorni di previsione Open-Meteo), poi la climatologia. È ottimistico:
@@ -294,9 +394,14 @@ class Covariates:
 
     weather: pd.DataFrame | None = None
     gas: pd.Series | None = None
+    co2: pd.Series | None = None
+    macro: pd.DataFrame | None = None  # tassi e inflazione BCE per data di disponibilità (macro.py)
     weather_known_days: int | None = None
     issue: pd.Timestamp | None = None
     _clim: dict = field(default_factory=dict, repr=False)
+
+    def has(self, tag: str) -> bool:
+        return {"meteo": self.weather, "gas": self.gas, "co2": self.co2, "macro": self.macro}[tag] is not None
 
     def issue_time(self, ctx_index: pd.DatetimeIndex) -> pd.Timestamp:
         if self.issue is not None:
@@ -326,9 +431,33 @@ class Covariates:
         arr = np.where(np.isnan(v.to_numpy()), clim, v.to_numpy())
         return standardize(arr.T, len(ctx))
 
-    def past(self, ctx_index: pd.DatetimeIndex) -> np.ndarray:
-        """Gas noto all'emissione, forma (1, T), standardizzato."""
-        if self.gas is None:
-            raise CovariateError("gas non disponibile")
-        g = gas_hourly(self.gas, ctx_index, self.issue_time(ctx_index))
-        return standardize(g[None, :], len(ctx_index))
+    def past(self, ctx_index: pd.DatetimeIndex, which=("gas",)) -> np.ndarray:
+        """Gas e/o CO2 noti all'emissione, forma (len(which), T), standardizzati."""
+        rows = []
+        for k in which:
+            daily = {"gas": self.gas, "co2": self.co2}[k]
+            if daily is None:
+                raise CovariateError(f"{k} non disponibile")
+            rows.append(gas_hourly(daily, ctx_index, self.issue_time(ctx_index)))
+        return standardize(np.vstack(rows), len(ctx_index))
+
+    def slow(self, points: pd.DatetimeIndex, cutoff: pd.Timestamp, which) -> np.ndarray:
+        """Covariate lente per i modelli giornalieri, forma (righe, T), standardizzate.
+
+        Ogni punto (data senza fuso) prende l'ultimo
+        valore noto a min(punto, cutoff). Gas e CO2: chiusura del giorno d nota da d+1;
+        macro: due righe (tasso BCE e inflazione), già indicizzate per data di disponibilità."""
+        rows = []
+        for k in which:
+            if k == "macro":
+                if self.macro is None:
+                    raise CovariateError("tassi e inflazione non disponibili")
+                rows += [asof(self.macro[c].dropna(), points, cutoff) for c in self.macro.columns]
+                continue
+            daily = {"gas": self.gas, "co2": self.co2}[k]
+            if daily is None:
+                raise CovariateError(f"{k} non disponibile")
+            idx = pd.DatetimeIndex(daily.index)
+            idx = (idx.tz_localize(None) if idx.tz is not None else idx).normalize() + pd.Timedelta(days=1)
+            rows.append(asof(pd.Series(daily.to_numpy(dtype="float64"), index=idx), points, cutoff))
+        return standardize(np.vstack(rows), len(points))
